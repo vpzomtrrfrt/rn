@@ -8,6 +8,20 @@ uses
 
 const
   BUF_SIZE = 4096;
+  MAX_DNS_TCP_MESSAGE = 65535;
+  MAX_TCP_CLIENTS = 64;
+  MAX_TCP_BUFFER = 262144;
+  TCP_IDLE_SECONDS = 15;
+  TCP_BACKLOG = 64;
+  UPSTREAM_TIMEOUT_SECONDS = 2;
+  {$ifdef linux}
+  TCP_SEND_FLAGS = MSG_NOSIGNAL; { avoid SIGPIPE on disconnected Linux peers }
+  {$else}
+  TCP_SEND_FLAGS = 0;
+  {$endif}
+  {$ifdef freebsd}
+  RN_SO_NOSIGPIPE = $0800; { FreeBSD sys/sys/socket.h }
+  {$endif}
   DEFAULT_CONFIG_FILE = '/etc/rn.conf';
   DEFAULT_LOG_FILE = '/var/log/rn.log';
   DEFAULT_BIND4 = '127.0.0.1';
@@ -20,6 +34,7 @@ type
   TStringArray = array of AnsiString;
   TSockAddrBuf = packed array[0..127] of Byte;
   TServerKind = (skIPv4, skIPv6);
+  TTransport = (trUDP, trTCP);
 
   TUpstream = record
     Host: AnsiString;
@@ -33,15 +48,27 @@ type
   TListener = record
     Sock: LongInt;
     Kind: TServerKind;
+    Transport: TTransport;
     AddrText: AnsiString;
     Port: Word;
   end;
   TListenerArray = array of TListener;
 
+  TTCPClient = record
+    Sock: LongInt;
+    Input: TBytes;
+    Output: TBytes;
+    Sent: Integer;
+    LastActive: TDateTime;
+    Desc: AnsiString;
+  end;
+  TTCPClientArray = array of TTCPClient;
+
 var
   ListenPort: Word = 53;
   Upstreams: TUpstreamArray;
   Listeners: TListenerArray;
+  TCPClients: TTCPClientArray;
   Bind4List: TStringArray;
   Bind6List: TStringArray;
   LogFilePath: AnsiString = DEFAULT_LOG_FILE;
@@ -124,7 +151,7 @@ end;
 
 procedure Usage;
 begin
-  Writeln('rn - local .v6.alt DNS responder + UDP forwarder');
+  Writeln('rn - local .v6.alt DNS responder + UDP/TCP DNS forwarder');
   Writeln('');
   Writeln('Usage:');
   Writeln('  rn <port> <upstream[:port]> [upstream[:port] ...] [options]');
@@ -245,17 +272,26 @@ begin
   Upstreams[N] := U;
 end;
 
-function BindIPv4(const IP: AnsiString; Port: Word; out Sock: LongInt): Boolean;
+function TransportText(Transport: TTransport): AnsiString;
+begin
+  if Transport = trTCP then Result := 'TCP' else Result := 'UDP';
+end;
+
+function BindIPv4(const IP: AnsiString; Port: Word; Transport: TTransport;
+  out Sock: LongInt): Boolean;
 var
   Addr: TInetSockAddr;
-  Opt, E: LongInt;
+  Opt, E, SockType: LongInt;
 begin
   Result := False;
-  Sock := fpsocket(AF_INET, SOCK_DGRAM, 0);
+  SockType := SOCK_DGRAM;
+  if Transport = trTCP then SockType := SOCK_STREAM;
+  Sock := fpsocket(AF_INET, SockType, 0);
   if Sock < 0 then
   begin
     E := fpgeterrno;
-    LogLine('IPv4 socket() failed: ' + IntToStr(E) + ' ' + SysErrorMessage(E), True);
+    LogLine('IPv4 ' + TransportText(Transport) + ' socket() failed: ' +
+      IntToStr(E) + ' ' + SysErrorMessage(E), True);
     Exit;
   end;
 
@@ -270,7 +306,18 @@ begin
   if fpbind(Sock, @Addr, SizeOf(Addr)) <> 0 then
   begin
     E := fpgeterrno;
-    LogLine('IPv4 bind(' + IP + ':' + IntToStr(Port) + ') failed: ' + IntToStr(E) + ' ' + SysErrorMessage(E), True);
+    LogLine('IPv4 ' + TransportText(Transport) + ' bind(' + IP + ':' +
+      IntToStr(Port) + ') failed: ' + IntToStr(E) + ' ' + SysErrorMessage(E), True);
+    FpClose(Sock);
+    Sock := -1;
+    Exit;
+  end;
+
+  if (Transport = trTCP) and (fplisten(Sock, TCP_BACKLOG) <> 0) then
+  begin
+    E := fpgeterrno;
+    LogLine('IPv4 listen(' + IP + ':' + IntToStr(Port) + ') failed: ' +
+      IntToStr(E) + ' ' + SysErrorMessage(E), True);
     FpClose(Sock);
     Sock := -1;
     Exit;
@@ -279,17 +326,21 @@ begin
   Result := True;
 end;
 
-function BindIPv6(const IP: AnsiString; Port: Word; out Sock: LongInt): Boolean;
+function BindIPv6(const IP: AnsiString; Port: Word; Transport: TTransport;
+  out Sock: LongInt): Boolean;
 var
   Addr: TInetSockAddr6;
-  Opt, E: LongInt;
+  Opt, E, SockType: LongInt;
 begin
   Result := False;
-  Sock := fpsocket(AF_INET6, SOCK_DGRAM, 0);
+  SockType := SOCK_DGRAM;
+  if Transport = trTCP then SockType := SOCK_STREAM;
+  Sock := fpsocket(AF_INET6, SockType, 0);
   if Sock < 0 then
   begin
     E := fpgeterrno;
-    LogLine('IPv6 socket() failed: ' + IntToStr(E) + ' ' + SysErrorMessage(E), True);
+    LogLine('IPv6 ' + TransportText(Transport) + ' socket() failed: ' +
+      IntToStr(E) + ' ' + SysErrorMessage(E), True);
     Exit;
   end;
 
@@ -297,6 +348,10 @@ begin
   fpsetsockopt(Sock, SOL_SOCKET, SO_REUSEADDR, @Opt, SizeOf(Opt));
   {$ifdef IPV6_V6ONLY}
   fpsetsockopt(Sock, IPPROTO_IPV6, IPV6_V6ONLY, @Opt, SizeOf(Opt));
+  {$endif}
+  {$ifdef freebsd}
+  if Transport = trTCP then
+    fpsetsockopt(Sock, SOL_SOCKET, RN_SO_NOSIGPIPE, @Opt, SizeOf(Opt));
   {$endif}
 
   FillChar(Addr, SizeOf(Addr), 0);
@@ -307,7 +362,18 @@ begin
   if fpbind(Sock, @Addr, SizeOf(Addr)) <> 0 then
   begin
     E := fpgeterrno;
-    LogLine('IPv6 bind([' + IP + ']:' + IntToStr(Port) + ') failed: ' + IntToStr(E) + ' ' + SysErrorMessage(E), True);
+    LogLine('IPv6 ' + TransportText(Transport) + ' bind([' + IP + ']:' +
+      IntToStr(Port) + ') failed: ' + IntToStr(E) + ' ' + SysErrorMessage(E), True);
+    FpClose(Sock);
+    Sock := -1;
+    Exit;
+  end;
+
+  if (Transport = trTCP) and (fplisten(Sock, TCP_BACKLOG) <> 0) then
+  begin
+    E := fpgeterrno;
+    LogLine('IPv6 listen([' + IP + ']:' + IntToStr(Port) + ') failed: ' +
+      IntToStr(E) + ' ' + SysErrorMessage(E), True);
     FpClose(Sock);
     Sock := -1;
     Exit;
@@ -316,7 +382,8 @@ begin
   Result := True;
 end;
 
-procedure AddListener(Kind: TServerKind; const AddrText: AnsiString; Port: Word; Sock: LongInt);
+procedure AddListener(Kind: TServerKind; Transport: TTransport;
+  const AddrText: AnsiString; Port: Word; Sock: LongInt);
 var
   N: Integer;
 begin
@@ -324,6 +391,7 @@ begin
   SetLength(Listeners, N + 1);
   Listeners[N].Sock := Sock;
   Listeners[N].Kind := Kind;
+  Listeners[N].Transport := Transport;
   Listeners[N].AddrText := AddrText;
   Listeners[N].Port := Port;
 end;
@@ -335,15 +403,24 @@ var
 begin
   SetLength(Listeners, 0);
   for I := 0 to High(Bind4List) do
-    if BindIPv4(Bind4List[I], ListenPort, Sock) then
-      AddListener(skIPv4, Bind4List[I], ListenPort, Sock);
+  begin
+    if BindIPv4(Bind4List[I], ListenPort, trUDP, Sock) then
+      AddListener(skIPv4, trUDP, Bind4List[I], ListenPort, Sock);
+    if BindIPv4(Bind4List[I], ListenPort, trTCP, Sock) then
+      AddListener(skIPv4, trTCP, Bind4List[I], ListenPort, Sock);
+  end;
   for I := 0 to High(Bind6List) do
-    if BindIPv6(Bind6List[I], ListenPort, Sock) then
-      AddListener(skIPv6, Bind6List[I], ListenPort, Sock);
+  begin
+    if BindIPv6(Bind6List[I], ListenPort, trUDP, Sock) then
+      AddListener(skIPv6, trUDP, Bind6List[I], ListenPort, Sock);
+    if BindIPv6(Bind6List[I], ListenPort, trTCP, Sock) then
+      AddListener(skIPv6, trTCP, Bind6List[I], ListenPort, Sock);
+  end;
 
   if Length(Listeners) = 0 then
   begin
-    LogLine('Could not bind any listening sockets on UDP port ' + IntToStr(ListenPort), True);
+    LogLine('Could not bind any listening sockets on port ' +
+      IntToStr(ListenPort), True);
     Halt(1);
   end;
 end;
@@ -421,12 +498,13 @@ begin
     DNS_TYPE_A: Result := 'A';
     DNS_TYPE_AAAA: Result := 'AAAA';
     DNS_TYPE_PTR: Result := 'PTR';
+    DNS_TYPE_ANY: Result := 'ANY';
   else
     Result := IntToStr(QType);
   end;
 end;
 
-function ForwardQuery(const Packet: array of Byte; PacketLen: Integer; out Reply: TBytes): Integer;
+function ForwardQueryUDP(const Packet: array of Byte; PacketLen: Integer; out Reply: TBytes): Integer;
 var
   I, S, R: Integer;
   FromBuf: TSockAddrBuf;
@@ -472,51 +550,142 @@ begin
   end;
 end;
 
-procedure SendResponse(Sock: LongInt; const PeerBuf: TSockAddrBuf; PeerLen: TSockLen;
-  const Resp: TBytes; RespLen: Integer);
-begin
-  if RespLen > 0 then
-    fpsendto(Sock, @Resp[0], RespLen, 0, @PeerBuf[0], PeerLen);
-end;
-
-procedure SendSimpleError(Sock: LongInt; const PeerBuf: TSockAddrBuf; PeerLen: TSockLen;
-  const Query: array of Byte; QueryLen: Integer; RCode: Byte);
+{ DNS messages over TCP are prefixed by a 16-bit big-endian length (RFC 7766). }
+function SendAllTCP(Sock: LongInt; const Data; Count: Integer): Boolean;
 var
-  ID, Flags: Word;
-  Q: TDNSQuestion;
-  Resp: TBytes;
-  RespLen: Integer;
+  P: PByte;
+  Done, N: Integer;
 begin
-  if ParseDNSQuestion(Query[0], QueryLen, ID, Flags, Q) then
+  Result := False;
+  P := @Data;
+  Done := 0;
+  while Done < Count do
   begin
-    RespLen := BuildNoDataResponse(Query[0], QueryLen, Q, RCode, Resp);
-    SendResponse(Sock, PeerBuf, PeerLen, Resp, RespLen);
+    N := fpsend(Sock, P + Done, Count - Done, TCP_SEND_FLAGS);
+    if N <= 0 then Exit;
+    Inc(Done, N);
   end;
+  Result := True;
 end;
 
-procedure HandleOne(Sock: LongInt; const ListenerDesc: AnsiString);
+function RecvAllTCP(Sock: LongInt; var Data; Count: Integer): Boolean;
 var
-  PeerBuf: TSockAddrBuf;
-  PeerLen: TSockLen;
-  Buf: array[0..BUF_SIZE - 1] of Byte;
-  N: Integer;
+  P: PByte;
+  Done, N: Integer;
+begin
+  Result := False;
+  P := @Data;
+  Done := 0;
+  while Done < Count do
+  begin
+    N := fprecv(Sock, P + Done, Count - Done, 0);
+    if N <= 0 then Exit;
+    Inc(Done, N);
+  end;
+  Result := True;
+end;
+
+{ Bound TCP connect time as well as the subsequent send/recv operations. }
+function ConnectToUpstream(Sock: LongInt; const U: TUpstream): Boolean;
+var
+  Flags, R, ErrorCode: LongInt;
+  ErrorLen: TSockLen;
+  WriteFds: TFDSet;
+  TV: TTimeVal;
+begin
+  Result := False;
+  Flags := fpfcntl(Sock, F_GETFL, 0);
+  if Flags < 0 then Exit;
+  if fpfcntl(Sock, F_SETFL, Flags or O_NONBLOCK) < 0 then Exit;
+
+  if U.Kind = skIPv4 then
+    R := fpconnect(Sock, @U.Addr4, SizeOf(U.Addr4))
+  else
+    R := fpconnect(Sock, @U.Addr6, SizeOf(U.Addr6));
+
+  if R <> 0 then
+  begin
+    fpFD_ZERO(WriteFds);
+    fpFD_SET(Sock, WriteFds);
+    TV.tv_sec := UPSTREAM_TIMEOUT_SECONDS;
+    TV.tv_usec := 0;
+    if fpselect(Sock + 1, nil, @WriteFds, nil, @TV) <= 0 then Exit;
+    ErrorCode := 0;
+    ErrorLen := SizeOf(ErrorCode);
+    if (fpgetsockopt(Sock, SOL_SOCKET, SO_ERROR, @ErrorCode, @ErrorLen) <> 0)
+      or (ErrorCode <> 0) then Exit;
+  end;
+
+  if fpfcntl(Sock, F_SETFL, Flags) < 0 then Exit;
+  Result := True;
+end;
+
+function ForwardQueryTCP(const Packet: array of Byte; PacketLen: Integer;
+  out Reply: TBytes): Integer;
+var
+  I, S, MsgLen: Integer;
+  Prefix: array[0..1] of Byte;
+  TV: TTimeVal;
+  Opt: LongInt;
+begin
+  Result := 0;
+  SetLength(Reply, 0);
+  if (PacketLen <= 0) or (PacketLen > MAX_DNS_TCP_MESSAGE) then Exit;
+
+  for I := 0 to High(Upstreams) do
+  begin
+    if Upstreams[I].Kind = skIPv4 then
+      S := fpsocket(AF_INET, SOCK_STREAM, 0)
+    else
+      S := fpsocket(AF_INET6, SOCK_STREAM, 0);
+    if S < 0 then Continue;
+
+    {$ifdef freebsd}
+    Opt := 1;
+    fpsetsockopt(S, SOL_SOCKET, RN_SO_NOSIGPIPE, @Opt, SizeOf(Opt));
+    {$endif}
+    TV.tv_sec := UPSTREAM_TIMEOUT_SECONDS;
+    TV.tv_usec := 0;
+    fpsetsockopt(S, SOL_SOCKET, SO_RCVTIMEO, @TV, SizeOf(TV));
+    fpsetsockopt(S, SOL_SOCKET, SO_SNDTIMEO, @TV, SizeOf(TV));
+
+    Prefix[0] := Byte(PacketLen shr 8);
+    Prefix[1] := Byte(PacketLen and $FF);
+    if ConnectToUpstream(S, Upstreams[I]) and
+      SendAllTCP(S, Prefix, SizeOf(Prefix)) and
+      SendAllTCP(S, Packet[0], PacketLen) and
+      RecvAllTCP(S, Prefix, SizeOf(Prefix)) then
+    begin
+      MsgLen := (Integer(Prefix[0]) shl 8) or Integer(Prefix[1]);
+      if (MsgLen >= 12) and (MsgLen <= MAX_DNS_TCP_MESSAGE) then
+      begin
+        SetLength(Reply, MsgLen);
+        if RecvAllTCP(S, Reply[0], MsgLen) then
+        begin
+          FpClose(S);
+          Exit(MsgLen);
+        end;
+      end;
+    end;
+    FpClose(S);
+  end;
+  SetLength(Reply, 0);
+end;
+
+{ Shared DNS resolution path for both UDP datagrams and framed TCP messages. }
+function ProcessDNSQuery(const Buf: array of Byte; N: Integer;
+  const ListenerDesc: AnsiString; ViaTCP: Boolean; out Resp: TBytes): Integer;
+var
   ID, Flags: Word;
   Q: TDNSQuestion;
   IPv6: TIPv6Bytes;
-  Resp: TBytes;
-  RespLen: Integer;
-  Forwarded: TBytes;
   PtrName: AnsiString;
 begin
-  PeerLen := SizeOf(PeerBuf);
-  N := fprecvfrom(Sock, @Buf[0], SizeOf(Buf), 0, @PeerBuf[0], @PeerLen);
-  if N <= 0 then
-    Exit;
-
-  if not ParseDNSQuestion(Buf[0], N, ID, Flags, Q) then
+  Result := 0;
+  SetLength(Resp, 0);
+  if (N < 12) or not ParseDNSQuestion(Buf[0], N, ID, Flags, Q) then
   begin
     LogLine('Malformed DNS packet on ' + ListenerDesc, True);
-    SendSimpleError(Sock, PeerBuf, PeerLen, Buf, N, DNS_RCODE_SERVFAIL);
     Exit;
   end;
 
@@ -527,23 +696,19 @@ begin
   begin
     if TryDecodeV6AltHost(Q.QName, IPv6) then
     begin
-      if Q.QType = DNS_TYPE_AAAA then
-        RespLen := BuildAAAAResponse(Buf[0], N, Q, IPv6, DEFAULT_TTL, Resp)
+      if Q.QType in [DNS_TYPE_AAAA, DNS_TYPE_ANY] then
+        Result := BuildAAAAResponse(Buf[0], N, Q, IPv6, DEFAULT_TTL, Resp)
       else
-        RespLen := BuildNoDataResponse(Buf[0], N, Q, DNS_RCODE_NOERROR, Resp);
-      SendResponse(Sock, PeerBuf, PeerLen, Resp, RespLen);
+        Result := BuildNoDataResponse(Buf[0], N, Q, DNS_RCODE_NOERROR, Resp);
       if LogQueries then
         LogLine('Local AAAA ' + Q.QName + ' -> ' + IPv6BytesToText(IPv6));
-      Exit;
     end
     else
     begin
-      RespLen := BuildNoDataResponse(Buf[0], N, Q, DNS_RCODE_NXDOMAIN, Resp);
-      SendResponse(Sock, PeerBuf, PeerLen, Resp, RespLen);
-      if LogQueries then
-        LogLine('NXDOMAIN ' + Q.QName);
-      Exit;
+      Result := BuildNoDataResponse(Buf[0], N, Q, DNS_RCODE_NXDOMAIN, Resp);
+      if LogQueries then LogLine('NXDOMAIN ' + Q.QName);
     end;
+    Exit;
   end;
 
   if (Q.QClass = DNS_CLASS_IN) and IsIP6ArpaName(Q.QName) then
@@ -551,11 +716,10 @@ begin
     if TryParseIP6ArpaQName(Q.QName, IPv6) then
     begin
       PtrName := IPv6BytesToV6AltHost(IPv6);
-      if Q.QType = DNS_TYPE_PTR then
-        RespLen := BuildPTRResponse(Buf[0], N, Q, PtrName, DEFAULT_TTL, Resp)
+      if Q.QType in [DNS_TYPE_PTR, DNS_TYPE_ANY] then
+        Result := BuildPTRResponse(Buf[0], N, Q, PtrName, DEFAULT_TTL, Resp)
       else
-        RespLen := BuildNoDataResponse(Buf[0], N, Q, DNS_RCODE_NOERROR, Resp);
-      SendResponse(Sock, PeerBuf, PeerLen, Resp, RespLen);
+        Result := BuildNoDataResponse(Buf[0], N, Q, DNS_RCODE_NOERROR, Resp);
       if LogQueries then
         LogLine('Local PTR ' + IPv6BytesToText(IPv6) + ' -> ' + PtrName);
       Exit;
@@ -564,10 +728,12 @@ begin
 
   if Length(Upstreams) > 0 then
   begin
-    RespLen := ForwardQuery(Buf, N, Forwarded);
-    if RespLen > 0 then
+    if ViaTCP then
+      Result := ForwardQueryTCP(Buf, N, Resp)
+    else
+      Result := ForwardQueryUDP(Buf, N, Resp);
+    if Result > 0 then
     begin
-      SendResponse(Sock, PeerBuf, PeerLen, Forwarded, RespLen);
       if LogQueries then
         LogLine('Forwarded ' + QTypeToText(Q.QType) + ' ' + Q.QName);
       Exit;
@@ -576,17 +742,178 @@ begin
 
   if LogQueries then
     LogLine('SERVFAIL ' + QTypeToText(Q.QType) + ' ' + Q.QName, True);
-  SendSimpleError(Sock, PeerBuf, PeerLen, Buf, N, DNS_RCODE_SERVFAIL);
+  Result := BuildNoDataResponse(Buf[0], N, Q, DNS_RCODE_SERVFAIL, Resp);
+end;
+
+procedure HandleOneUDP(Sock: LongInt; const ListenerDesc: AnsiString);
+var
+  PeerBuf: TSockAddrBuf;
+  PeerLen: TSockLen;
+  Buf: array[0..BUF_SIZE - 1] of Byte;
+  N, RespLen: Integer;
+  Resp: TBytes;
+begin
+  PeerLen := SizeOf(PeerBuf);
+  N := fprecvfrom(Sock, @Buf[0], SizeOf(Buf), 0, @PeerBuf[0], @PeerLen);
+  if N <= 0 then Exit;
+  RespLen := ProcessDNSQuery(Buf, N, ListenerDesc + ' UDP', False, Resp);
+  if RespLen > 0 then
+    fpsendto(Sock, @Resp[0], RespLen, 0, @PeerBuf[0], PeerLen);
+end;
+
+procedure CloseTCPClient(Index: Integer);
+begin
+  if TCPClients[Index].Sock >= 0 then
+    FpClose(TCPClients[Index].Sock);
+  TCPClients[Index].Sock := -1;
+  SetLength(TCPClients[Index].Input, 0);
+  SetLength(TCPClients[Index].Output, 0);
+end;
+
+{ Consume complete length-prefixed messages; incomplete messages remain buffered. }
+procedure ProcessTCPFrames(Index: Integer);
+var
+  MsgLen, Remaining, RespLen, OldSize: Integer;
+  Packet, Resp: TBytes;
+begin
+  while (TCPClients[Index].Sock >= 0) and
+        (Length(TCPClients[Index].Input) >= 2) do
+  begin
+    MsgLen := (Integer(TCPClients[Index].Input[0]) shl 8) or
+      Integer(TCPClients[Index].Input[1]);
+    if MsgLen = 0 then
+    begin
+      CloseTCPClient(Index);
+      Exit;
+    end;
+    if Length(TCPClients[Index].Input) < MsgLen + 2 then Exit;
+
+    SetLength(Packet, MsgLen);
+    Move(TCPClients[Index].Input[2], Packet[0], MsgLen);
+    Remaining := Length(TCPClients[Index].Input) - MsgLen - 2;
+    if Remaining > 0 then
+      Move(TCPClients[Index].Input[MsgLen + 2], TCPClients[Index].Input[0], Remaining);
+    SetLength(TCPClients[Index].Input, Remaining);
+
+    RespLen := ProcessDNSQuery(Packet, MsgLen, TCPClients[Index].Desc + ' TCP', True, Resp);
+    if RespLen <= 0 then Continue;
+    OldSize := Length(TCPClients[Index].Output);
+    if (RespLen > MAX_DNS_TCP_MESSAGE) or
+       (OldSize + RespLen + 2 > MAX_TCP_BUFFER) then
+    begin
+      CloseTCPClient(Index);
+      Exit;
+    end;
+    SetLength(TCPClients[Index].Output, OldSize + RespLen + 2);
+    TCPClients[Index].Output[OldSize] := Byte(RespLen shr 8);
+    TCPClients[Index].Output[OldSize + 1] := Byte(RespLen and $FF);
+    Move(Resp[0], TCPClients[Index].Output[OldSize + 2], RespLen);
+  end;
+end;
+
+procedure HandleTCPRead(Index: Integer);
+var
+  Buf: array[0..BUF_SIZE - 1] of Byte;
+  N, OldSize: Integer;
+begin
+  N := fprecv(TCPClients[Index].Sock, @Buf[0], SizeOf(Buf), 0);
+  if N <= 0 then
+  begin
+    CloseTCPClient(Index);
+    Exit;
+  end;
+  TCPClients[Index].LastActive := Now;
+  OldSize := Length(TCPClients[Index].Input);
+  if OldSize + N > MAX_TCP_BUFFER then
+  begin
+    CloseTCPClient(Index);
+    Exit;
+  end;
+  SetLength(TCPClients[Index].Input, OldSize + N);
+  Move(Buf[0], TCPClients[Index].Input[OldSize], N);
+  ProcessTCPFrames(Index);
+end;
+
+procedure HandleTCPWrite(Index: Integer);
+var
+  N: Integer;
+begin
+  N := fpsend(TCPClients[Index].Sock,
+    @TCPClients[Index].Output[TCPClients[Index].Sent],
+    Length(TCPClients[Index].Output) - TCPClients[Index].Sent, TCP_SEND_FLAGS);
+  if N <= 0 then
+  begin
+    CloseTCPClient(Index);
+    Exit;
+  end;
+  TCPClients[Index].LastActive := Now;
+  Inc(TCPClients[Index].Sent, N);
+  if TCPClients[Index].Sent = Length(TCPClients[Index].Output) then
+  begin
+    TCPClients[Index].Sent := 0;
+    SetLength(TCPClients[Index].Output, 0);
+  end;
+end;
+
+procedure HandleTCPAccept(const Listener: TListener);
+var
+  NewSock, Flags, N: LongInt;
+  Peer: TSockAddrBuf;
+  PeerLen: TSockLen;
+begin
+  PeerLen := SizeOf(Peer);
+  NewSock := fpaccept(Listener.Sock, @Peer[0], @PeerLen);
+  if NewSock < 0 then Exit;
+  if Length(TCPClients) >= MAX_TCP_CLIENTS then
+  begin
+    FpClose(NewSock);
+    Exit;
+  end;
+  Flags := fpfcntl(NewSock, F_GETFL, 0);
+  if (Flags < 0) or
+     (fpfcntl(NewSock, F_SETFL, Flags or O_NONBLOCK) < 0) then
+  begin
+    FpClose(NewSock);
+    Exit;
+  end;
+  {$ifdef freebsd}
+  Flags := 1;
+  fpsetsockopt(NewSock, SOL_SOCKET, RN_SO_NOSIGPIPE, @Flags, SizeOf(Flags));
+  {$endif}
+  N := Length(TCPClients);
+  SetLength(TCPClients, N + 1);
+  TCPClients[N].Sock := NewSock;
+  SetLength(TCPClients[N].Input, 0);
+  SetLength(TCPClients[N].Output, 0);
+  TCPClients[N].Sent := 0;
+  TCPClients[N].LastActive := Now;
+  TCPClients[N].Desc := Listener.AddrText + ':' + IntToStr(Listener.Port);
+end;
+
+procedure RemoveClosedClients;
+var
+  I, J: Integer;
+begin
+  for I := High(TCPClients) downto 0 do
+    if TCPClients[I].Sock < 0 then
+    begin
+      for J := I to High(TCPClients) - 1 do
+        TCPClients[J] := TCPClients[J + 1];
+      SetLength(TCPClients, Length(TCPClients) - 1);
+    end;
 end;
 
 procedure MainLoop;
 var
-  Readfds: TFDSet;
+  Readfds, Writefds: TFDSet;
   MaxFD, R, I: LongInt;
+  TV: TTimeVal;
+  NowValue: TDateTime;
 begin
   while True do
   begin
     fpFD_ZERO(Readfds);
+    fpFD_ZERO(Writefds);
     MaxFD := -1;
 
     for I := 0 to High(Listeners) do
@@ -595,14 +922,49 @@ begin
       if Listeners[I].Sock > MaxFD then
         MaxFD := Listeners[I].Sock;
     end;
+    for I := 0 to High(TCPClients) do
+      if TCPClients[I].Sock >= 0 then
+      begin
+        fpFD_SET(TCPClients[I].Sock, Readfds);
+        if TCPClients[I].Sent < Length(TCPClients[I].Output) then
+          fpFD_SET(TCPClients[I].Sock, Writefds);
+        if TCPClients[I].Sock > MaxFD then
+          MaxFD := TCPClients[I].Sock;
+      end;
 
-    R := fpselect(MaxFD + 1, @Readfds, nil, nil, nil);
-    if R <= 0 then
-      Continue;
+    TV.tv_sec := 1;
+    TV.tv_usec := 0;
+    R := fpselect(MaxFD + 1, @Readfds, @Writefds, nil, @TV);
+    if R > 0 then
+    begin
+      for I := 0 to High(Listeners) do
+        if fpFD_ISSET(Listeners[I].Sock, Readfds) <> 0 then
+        begin
+          if Listeners[I].Transport = trTCP then
+            HandleTCPAccept(Listeners[I])
+          else
+            HandleOneUDP(Listeners[I].Sock,
+              Listeners[I].AddrText + ':' + IntToStr(Listeners[I].Port));
+        end;
 
-    for I := 0 to High(Listeners) do
-      if fpFD_ISSET(Listeners[I].Sock, Readfds) <> 0 then
-        HandleOne(Listeners[I].Sock, Listeners[I].AddrText + ':' + IntToStr(Listeners[I].Port));
+      for I := 0 to High(TCPClients) do
+        if TCPClients[I].Sock >= 0 then
+        begin
+          if fpFD_ISSET(TCPClients[I].Sock, Readfds) <> 0 then
+            HandleTCPRead(I);
+          if (TCPClients[I].Sock >= 0) and
+             (TCPClients[I].Sent < Length(TCPClients[I].Output)) and
+             (fpFD_ISSET(TCPClients[I].Sock, Writefds) <> 0) then
+            HandleTCPWrite(I);
+        end;
+    end;
+
+    NowValue := Now;
+    for I := 0 to High(TCPClients) do
+      if (TCPClients[I].Sock >= 0) and
+         ((NowValue - TCPClients[I].LastActive) * 86400 > TCP_IDLE_SECONDS) then
+        CloseTCPClient(I);
+    RemoveClosedClients;
   end;
 end;
 
@@ -612,9 +974,11 @@ var
 begin
   for I := 0 to High(Listeners) do
     if Listeners[I].Kind = skIPv6 then
-      LogLine('Listening on [' + Listeners[I].AddrText + ']:' + IntToStr(Listeners[I].Port))
+      LogLine('Listening on ' + TransportText(Listeners[I].Transport) +
+        ' [' + Listeners[I].AddrText + ']:' + IntToStr(Listeners[I].Port))
     else
-      LogLine('Listening on ' + Listeners[I].AddrText + ':' + IntToStr(Listeners[I].Port));
+      LogLine('Listening on ' + TransportText(Listeners[I].Transport) +
+        ' ' + Listeners[I].AddrText + ':' + IntToStr(Listeners[I].Port));
 
   if Length(Upstreams) > 0 then
   begin

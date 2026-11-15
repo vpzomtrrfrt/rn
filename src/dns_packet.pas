@@ -11,6 +11,7 @@ const
   DNS_TYPE_A     = 1;
   DNS_TYPE_PTR   = 12;
   DNS_TYPE_AAAA  = 28;
+  DNS_TYPE_ANY   = 255;
   DNS_CLASS_IN   = 1;
 
   DNS_RCODE_NOERROR  = 0;

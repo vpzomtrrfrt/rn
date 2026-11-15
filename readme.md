@@ -8,7 +8,9 @@ It decodes the rightmost label before `.v6.alt` using the Prosody [mod_s2s_v6mes
 
 - local synthetic `AAAA` answers for `*.v6.alt`
 - local synthetic `PTR` answers for IPv6 `ip6.arpa`
-- UDP forwarding for other queries
+- UDP and TCP DNS service (including DNS-over-TCP length framing and persistent connections)
+- upstream forwarding over UDP for UDP clients and TCP for TCP clients
+- `ANY` queries for synthetic `*.v6.alt` and `ip6.arpa` records
 - multiple IPv4 and IPv6 bind addresses
 - `listen_mode=local|all`
 - file logging, with optional query logging
@@ -21,15 +23,13 @@ Build with:
 make
 ```
 
-This runs:
-
-```sh
-fpc rn.pas
-```
+The Makefile builds both the DNS daemon and the `v6alt` converter from
+sources in `src/` using Free Pascal (`fpc`).
 
 ## Install
 
-Install the binary, default config file, systemd unit, and OpenRC script:
+Install the binaries and default configuration file (install service files
+separately as described below):
 
 ```sh
 sudo make install
@@ -86,8 +86,6 @@ sudo make install-freebsd
 
 This installs the rc script to `/usr/local/etc/rc.d/rn`.
 
-````
-
 ## Install on Gentoo
 
 Add [norayr-overlay](https://github.com/norayr/norayr-overlay).
@@ -111,8 +109,10 @@ Note: to use ports below 1024, the program needs root privileges.
 Expected startup output:
 
 ```text
-Listening on 127.0.0.1:53
-Listening on [::1]:53
+Listening on UDP 127.0.0.1:53
+Listening on TCP 127.0.0.1:53
+Listening on UDP [::1]:53
+Listening on TCP [::1]:53
 Forwarding non-.v6.alt queries to:
   1.1.1.1:53
 ```
@@ -245,6 +245,66 @@ If you want to test over IPv6 loopback:
 dig @::1 -p 53 AAAA eaaq3o-e.v6.alt
 dig @::1 -p 53 A fsf.org
 ```
+
+## DNS `ANY` and TCP support
+
+`dig` commonly uses TCP for `ANY` queries. `rn` listens on both UDP and TCP
+on its configured bind addresses and port. Locally generated names are handled
+without consulting upstream DNS:
+
+- `*.v6.alt` with `AAAA` or `ANY` returns the synthetic `AAAA` record.
+- Valid reverse `ip6.arpa` names with `PTR` or `ANY` return the synthetic `PTR` record.
+- Other query types at these local names return a `NOERROR` response without data.
+- Queries outside the synthetic namespaces use the configured upstream DNS
+  servers (`dns=...`), over the same transport as the client query.
+
+Try these examples on an unprivileged test port:
+
+```sh
+./rn 5354 1.1.1.1 --log-file=/tmp/rn.log
+# In another terminal:
+dig @127.0.0.1 -p 5354 eaaq3o-e.v6.alt AAAA
+dig @127.0.0.1 -p 5354 eaaq3o-e.v6.alt ANY +notcp
+dig @127.0.0.1 -p 5354 eaaq3o-e.v6.alt AAAA +tcp
+dig @127.0.0.1 -p 5354 eaaq3o-e.v6.alt ANY +tcp
+```
+
+### TCP and `ANY` regression test
+
+The `test_dns_tcp.sh` integration test requires `dig` (from BIND). It verifies
+UDP and TCP `AAAA`/`ANY` answers, reverse `PTR`/`ANY` answers, IPv4 and IPv6
+loopback, and multiple queries over a persistent TCP connection (`dig +keepopen`).
+
+After building `rn`, launch a temporary instance on port 5354 and run the tests:
+
+```sh
+make
+./test_dns_tcp.sh --spawn
+```
+
+Or test an already-running resolver without starting or stopping it:
+
+```sh
+./test_dns_tcp.sh --port 5354
+./test_dns_tcp.sh --port 53
+```
+
+If IPv6 loopback is unavailable, add `--ipv4-only`. To also test forwarding
+of a public `A` record over UDP and TCP, add `--forward` (this requires
+reachable upstream DNS servers; in `--spawn` mode the upstream defaults to
+`1.1.1.1` and can be overridden with `UPSTREAM_DNS=...`). You can override
+the `rn` executable with `RN_BIN=./rn` and `dig` with `DIG_BIN=dig`.
+
+```sh
+./test_dns_tcp.sh --spawn --forward
+UPSTREAM_DNS=9.9.9.9 ./test_dns_tcp.sh --spawn --forward
+```
+
+A persistent TCP connection is exercised through `dig`'s `+keepopen` option;
+this is a protocol-level test, not a test of deliberately fragmented TCP writes.
+
+TCP is single-process and nonblocking for connected clients; the forwarding
+operation itself waits on an upstream timeout, as does UDP forwarding.
 
 ## Automatic test script
 
