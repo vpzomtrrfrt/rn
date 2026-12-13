@@ -154,7 +154,7 @@ begin
   Writeln('rn - local .v6.alt DNS responder + UDP/TCP DNS forwarder');
   Writeln('');
   Writeln('Usage:');
-  Writeln('  rn <port> <upstream[:port]> [upstream[:port] ...] [options]');
+  Writeln('  rn <port> [upstream[:port] ...] [options]');
   Writeln('  rn -c [config-file] [options]');
   Writeln('  rn -h | --help');
   Writeln('');
@@ -1096,12 +1096,6 @@ begin
       LogQueries := False
     else
       AddUpstream(Arg);
-  end;
-
-  if Length(Upstreams) = 0 then
-  begin
-    LogLine('Command-line mode requires at least one upstream server.', True);
-    Halt(1);
   end;
 end;
 
