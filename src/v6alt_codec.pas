@@ -38,7 +38,7 @@ var
   Base, P: SizeInt;
 begin
   Result := '';
-  if not EndsTextInsensitive('.v6.alt', Host) then
+  if not (EndsTextInsensitive('.v6.alt', Host) or EndsTextInsensitive('.v6a.lt', Host)) then
     Exit;
 
   Base := Length(Host) - Length('.v6.alt') + 1;

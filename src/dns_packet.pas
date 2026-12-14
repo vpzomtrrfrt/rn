@@ -69,8 +69,11 @@ var
   L: AnsiString;
 begin
   L := LowerCase(QName);
-  Result := (L = 'v6.alt') or ((Length(L) > Length('.v6.alt')) and
-    (Copy(L, Length(L) - Length('.v6.alt') + 1, Length('.v6.alt')) = '.v6.alt'));
+  Result := (L = 'v6.alt') or (L = 'v6a.lt') or ((Length(L) > Length('.v6.alt')) and
+    (
+      (Copy(L, Length(L) - Length('.v6.alt') + 1, Length('.v6.alt')) = '.v6.alt') or
+      (Copy(L, Length(L) - Length('.v6a.lt') + 1, Length('.v6a.lt')) = '.v6a.lt')
+    ));
 end;
 
 function IsIP6ArpaName(const QName: AnsiString): Boolean;
